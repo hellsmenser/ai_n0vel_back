@@ -1,6 +1,6 @@
 # Оркестратор для генерации сцен визуальной новеллы
 
-Минималистичное Python-приложение, отслеживающее изменения задач в MongoDB и генерирующее JSON-сцены строгого контракта v1. Это демонстрационный генератор, а не интеграция с LLM.
+Python-оркестратор принимает задачи из MongoDB, формирует метаданные истории и JSON-сцены строгого контракта v1, а затем атомарно публикует их для Ren'Py-клиента. По умолчанию используется полностью локальный детерминированный provider; опционально доступен ограниченный OpenAI-compatible JSON adapter для локальной или внешней модели.
 
 Связанный Ren'Py-клиент: [hellsmenser/ai_n0vel](https://github.com/hellsmenser/ai_n0vel).
 
@@ -8,7 +8,11 @@
 - `main.py` — точка входа.
 - `core/scene_generator.py` — demo-генератор v1; принимает task id как `scene_id` и использует только ресурсы текущего Ren'Py-клиента.
 - `core/scene_contract.py` — dependency-free проверка v1 перед публикацией.
-- `core/task_manager.py` — переходы задач и атомарная публикация `temp → fsync → replace → reread`.
+- `core/story_contract.py` — строгие контракты `story_request`, `story_metadata` и сохраняемого story context.
+- `core/gateway.py` — граница provider и детерминированная offline-реализация.
+- `core/openai_provider.py` — ограниченный OpenAI-compatible JSON adapter.
+- `core/task_repository.py` — атомарные claim/lease/retry/recovery операции.
+- `core/task_manager.py` — polling, двухфазная генерация metadata → scene и атомарная публикация `temp → fsync → replace → reread`.
 - `core/logger.py` — логирование.
 - `config/env.py` — загрузка переменных окружения (`python-dotenv`).
 - `logs/` — ротационные логи (создаются при запуске).
@@ -22,6 +26,10 @@
 Приложению нужны:
 - `MONGO_URI` — строка подключения к MongoDB (например: `mongodb://user:pass@host:27017/?authSource=admin`).
 - `MONGO_DB_NAME` — имя базы данных (опционально, по умолчанию `default_db`).
+- `AI_PROVIDER` — `deterministic` (по умолчанию, без сети) или `openai_compatible`.
+- `AI_BASE_URL` и `AI_MODEL` — обязательны только для `openai_compatible`.
+- `AI_API_KEY` — необязательный Bearer token; локальные OpenAI-compatible endpoints могут работать без него.
+- `AI_TIMEOUT_SECONDS` — timeout одного provider-вызова, больше 0 и меньше 120 секунд.
 
 Перед запуском контейнера задайте как минимум `MONGO_URI`.
 
@@ -116,11 +124,11 @@ docker run --rm orchestrator:latest python -m core.scene_generator > scene_sampl
 Полная локальная проверка генератора, валидатора и публикации:
 
 ```cmd
-python -m py_compile core\scene_generator.py core\scene_contract.py core\task_manager.py
+python -m py_compile core\gateway.py core\story_contract.py core\openai_provider.py core\task_repository.py core\task_manager.py
 python -m unittest discover -v
 ```
 
-Текущий suite: `30/30`; в него входят parity-проверки optional UI contract, wiring `payload.ui` и симметричный контракт фиксированных слотов персонажей.
+Текущий suite: `71/71`; он покрывает story/scene contracts, двухфазный Gateway, bounded JSON adapter, atomic claim/lease/recovery, capped retry, безопасную публикацию, optional UI и фиксированные слоты персонажей. Unit suite не выполняет сетевых запросов.
 
 Невалидный/отсутствующий результат и ошибка записи переводят задачу в `error` со структурированным кодом. Статус `done` устанавливается только после проверки контракта, атомарной записи, повторного чтения и проверки `scene_id == task_id`. Действие `music` намеренно не генерируется до появления handler и аудиоресурсов в клиенте.
 
@@ -133,7 +141,7 @@ docker run -d --restart=unless-stopped -e MONGO_URI=mongodb://host:27017 orchest
 ## Типичные проблемы
 1. Ошибка подключения: проверьте корректность `MONGO_URI` и сетевую доступность БД.
 2. Пустые логи: убедитесь, что директория смонтирована корректно (права записи для непривилегированного пользователя внутри контейнера).
-3. Зависание: приложение ожидает события в change stream. Убедитесь, что в MongoDB включён реплика сет (для `watch()` требуется replica set). В одиночном `mongod` без replica set change streams не работают.
+3. Задача не обрабатывается: проверьте `status`, `retry_at`, `lease.until` и структурированное поле `error`. Worker использует polling и автоматически возвращает просроченные lease в работу.
 
 ## Обновление образа
 После изменения зависимостей:

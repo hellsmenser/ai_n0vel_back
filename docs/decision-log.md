@@ -286,3 +286,18 @@
 - Способ устранить дублирование Python/Ren'Py validators (генерация из Schema или общий пакет).
 - Первый LLM provider и способ безопасной передачи секретов AI Gateway.
 - Структура Git: монорепозиторий или связанные репозитории/submodules.
+
+## D-018. Gateway разделяет metadata и scene, а worker владеет идентичностью и восстановлением
+
+**Дата:** 2026-11-08
+**Статус:** реализовано локально
+
+**Контекст.** Story builder отправляет недоверенный `story_request`, а клиенту нужны метаданные истории до первой сцены. Один неограниченный LLM-вызов не позволял надёжно сохранить название, каст и UI до генерации scene и повторял бы всю работу после временного сбоя.
+
+**Решение.** Root task обрабатывается в две фазы. Provider сначала возвращает только draft `title/synopsis/cast`; worker валидирует его, принудительно добавляет `story_id = queue_session_id` и UI из task payload, затем сохраняет `story_metadata` и durable `story_context` под активным lease. Только после checkpoint provider формирует scene v1. При retry готовый context используется повторно без нового metadata-вызова. Successor наследует этот context. По умолчанию работает детерминированный offline provider; OpenAI-compatible adapter включается только конфигурацией, принимает и возвращает ограниченный JSON, имеет timeout и idempotency key.
+
+**Компромиссы.** Provider prompt и Python-валидаторы остаются отдельными слоями, а синхронный HTTP-вызов занимает generation lease. Поэтому timeout меньше lease, ответ ограничен 1 MiB, а любые provider-данные повторно проверяются contract layer. Секрет не попадает в task/context и не логируется.
+
+**Проверка.** Unit tests подтверждают metadata-first порядок, принудительные story id/UI, advanced cast, checkpoint до scene, retry без повторной metadata-генерации, malformed/duplicate/oversized JSON, atomic claim/reclaim и stale-token veto. Текущий backend suite: `71/71`; внешняя сеть в тестах не используется.
+
+**Ограничение.** Реальный MongoDB + OpenAI-compatible endpoint end-to-end ещё не выполнен и остаётся следующей контрольной точкой.

@@ -117,7 +117,7 @@ def _validate_transform(transform, path):
         _fail(f"{path}.flip must be boolean")
 
 
-def _validate_action(action, index, characters):
+def _validate_action(action, index, characters, background_images, character_images):
     path = f"dialogue[{index}]"
     if not isinstance(action, dict):
         _fail(f"{path} must be an object")
@@ -137,13 +137,13 @@ def _validate_action(action, index, characters):
     elif action_type == "scene":
         _require_keys(action, {"type", "target"}, common | {"target"}, path)
         _validate_resource_target(
-            action["target"], f"{path}.target", BACKGROUND_IMAGES,
+            action["target"], f"{path}.target", background_images,
             f"{path}.target is not a supported background",
         )
     elif action_type == "show":
         _require_keys(action, {"type", "target"}, common | {"target", "transform"}, path)
         _validate_resource_target(
-            action["target"], f"{path}.target", CHARACTER_IMAGES,
+            action["target"], f"{path}.target", character_images,
             f"{path}.target is not a supported character image",
         )
         if "transform" in action:
@@ -151,7 +151,7 @@ def _validate_action(action, index, characters):
     elif action_type == "animate":
         _require_keys(action, {"type", "target", "effect"}, common | {"target", "effect"}, path)
         _validate_resource_target(
-            action["target"], f"{path}.target", CHARACTER_IMAGES,
+            action["target"], f"{path}.target", character_images,
             f"{path}.target is not a supported character image",
         )
         effect = action["effect"]
@@ -185,8 +185,14 @@ def _validate_action(action, index, characters):
         _fail(f"{path}.metadata must be an object")
 
 
-def validate_scene_v1(scene):
+def validate_scene_v1(scene, background_images=None, character_images=None):
     """Validate and return a v1 scene, or raise ``SceneContractError``."""
+    backgrounds = BACKGROUND_IMAGES if background_images is None else _validate_resource_set(
+        background_images, "background_images"
+    )
+    characters_resources = CHARACTER_IMAGES if character_images is None else _validate_resource_set(
+        character_images, "character_images"
+    )
     _scan_scene_limits(scene)
     _require_keys(scene, {"schema_version", "scene_id", "characters", "dialogue"}, ALLOWED_ROOT_KEYS, "scene")
     if not isinstance(scene["schema_version"], int) or isinstance(scene["schema_version"], bool) or scene["schema_version"] != 1:
@@ -209,13 +215,27 @@ def validate_scene_v1(scene):
     if not isinstance(dialogue, list) or len(dialogue) > MAX_DIALOGUE_ACTIONS:
         _fail(f"scene.dialogue must contain at most {MAX_DIALOGUE_ACTIONS} actions")
     for index, action in enumerate(dialogue):
-        _validate_action(action, index, characters)
+        _validate_action(action, index, characters, backgrounds, characters_resources)
     return scene
 
 
-def serialize_scene_v1(scene):
+def _validate_resource_set(resources, path):
+    if not isinstance(resources, (set, frozenset, list, tuple)):
+        _fail(f"{path} must be a collection of resource identifiers")
+    trusted = set()
+    for resource in resources:
+        _validate_identifier(resource, path)
+        trusted.add(resource)
+    return trusted
+
+
+def serialize_scene_v1(scene, background_images=None, character_images=None):
     """Return the sole publish representation or raise ``SceneContractError``."""
-    validate_scene_v1(scene)
+    validate_scene_v1(
+        scene,
+        background_images=background_images,
+        character_images=character_images,
+    )
     try:
         raw_bytes = json.dumps(
             scene,

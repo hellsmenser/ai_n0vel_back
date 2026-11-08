@@ -1,5 +1,6 @@
 import unittest
 from copy import deepcopy
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import re
@@ -15,7 +16,9 @@ if "bson" not in sys.modules:
     bson_stub.ObjectId = lambda value: value
     sys.modules["bson"] = bson_stub
 
-from core.task_manager import handle_ready_to_compile, handle_ready_to_generate
+from core.task_manager import generate_legacy_scene_for_task, handle_ready_to_compile
+from core.task_repository import TaskRepository
+from tests.test_task_repository import _FakeCollection
 
 
 _UI_OMITTED = object()
@@ -57,18 +60,6 @@ def _schema_accepts_ui(scene, schema):
         if "pattern" in field_schema and re.fullmatch(field_schema["pattern"], value) is None:
             return False
     return True
-
-
-class _FakeCollection:
-    def __init__(self):
-        self.calls = []
-
-    def update_one(self, query, update):
-        self.calls.append((query, update))
-
-    @property
-    def last_update(self):
-        return self.calls[-1][1]["$set"]
 
 
 class SceneUiContractTests(unittest.TestCase):
@@ -197,15 +188,12 @@ class TaskUiWiringTests(unittest.IsolatedAsyncioTestCase):
     task_id = "0123456789abcdef01234567"
 
     async def test_legacy_task_keeps_legacy_generator_call(self):
-        collection = _FakeCollection()
-
         with patch("core.task_manager.generate_scene", return_value={}) as generate:
-            await handle_ready_to_generate(collection, {"_id": self.task_id})
+            generate_legacy_scene_for_task({"_id": self.task_id})
 
         generate.assert_called_once_with(self.task_id)
 
     async def test_top_level_ui_is_supported_as_transition_fallback(self):
-        collection = _FakeCollection()
         ui = {
             "theme_id": "lovecraft_biopunk",
             "palette_id": "abyssal_green",
@@ -213,23 +201,18 @@ class TaskUiWiringTests(unittest.IsolatedAsyncioTestCase):
         }
 
         with patch("core.task_manager.generate_scene", return_value={}) as generate:
-            await handle_ready_to_generate(
-                collection,
-                {"_id": self.task_id, "ui": ui},
-            )
+            generate_legacy_scene_for_task({"_id": self.task_id, "ui": ui})
 
         generate.assert_called_once_with(self.task_id, ui=ui)
 
     async def test_canonical_payload_ui_has_priority_over_top_level_fallback(self):
-        collection = _FakeCollection()
         canonical_ui = {
             "theme_id": "science_fiction",
             "palette_id": "cyan_violet",
         }
 
         with patch("core.task_manager.generate_scene", return_value={}) as generate:
-            await handle_ready_to_generate(
-                collection,
+            generate_legacy_scene_for_task(
                 {
                     "_id": self.task_id,
                     "payload": {
@@ -243,30 +226,38 @@ class TaskUiWiringTests(unittest.IsolatedAsyncioTestCase):
         generate.assert_called_once_with(self.task_id, ui=canonical_ui)
 
     async def test_malformed_payload_ui_reaches_contract_error(self):
-        generated_collection = _FakeCollection()
         malformed_ui = {"theme_id": "../invalid"}
 
-        await handle_ready_to_generate(
-            generated_collection,
+        generated = generate_legacy_scene_for_task(
             {
                 "_id": self.task_id,
                 "payload": {"ui": malformed_ui},
             },
         )
 
-        generated = generated_collection.last_update
-        self.assertEqual(generated["status"], "generated")
-        self.assertEqual(generated["result"]["ui"], malformed_ui)
+        self.assertEqual(generated["ui"], malformed_ui)
 
-        compiled_collection = _FakeCollection()
-        await handle_ready_to_compile(
+        now = datetime(2026, 11, 8, 13, 30, tzinfo=timezone.utc)
+        compiled_collection = _FakeCollection([
+            {
+                "_id": self.task_id,
+                "status": "ready_to_compile",
+                "created_at": now,
+                "result": generated,
+            }
+        ])
+        repository = TaskRepository(
             compiled_collection,
-            {"_id": self.task_id, "result": generated["result"]},
+            worker_id="compiler-ui",
+            token_factory=lambda: "ui-token",
         )
+        claimed = repository.claim_next_compile(now=now)
+        await handle_ready_to_compile(repository, claimed, now=now)
 
-        self.assertEqual(compiled_collection.last_update["status"], "error")
+        final = compiled_collection.by_id(self.task_id)
+        self.assertEqual(final["status"], "error")
         self.assertEqual(
-            compiled_collection.last_update["error"]["code"],
+            final["error"]["code"],
             "scene_contract_invalid",
         )
 

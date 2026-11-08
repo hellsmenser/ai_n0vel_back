@@ -5,6 +5,7 @@ import types
 import tempfile
 from pathlib import Path
 from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 import json
 
 from core.scene_generator import generate_scene
@@ -14,9 +15,10 @@ if "bson" not in sys.modules:
     bson_stub.ObjectId = lambda value: value
     sys.modules["bson"] = bson_stub
 
-from core.task_manager import handle_ready_to_generate
-from core.task_manager import handle_ready_to_compile
+from core.task_manager import generate_legacy_scene_for_task, handle_ready_to_compile
+from core.task_repository import TaskRepository
 from core.scene_contract import SceneContractError, serialize_scene_v1, validate_scene_v1
+from tests.test_task_repository import _FakeCollection
 
 
 ALLOWED_ACTIONS = {
@@ -205,74 +207,77 @@ class SceneContractParityTests(unittest.TestCase):
             validate_scene_v1(scene)
 
 
-class _FakeCollection:
-    def __init__(self):
-        self.calls = []
-
-    def update_one(self, query, update):
-        self.calls.append((query, update))
-
-    @property
-    def last_update(self):
-        return self.calls[-1][1]["$set"]
-
-
 class TaskManagerSceneIdTests(unittest.IsolatedAsyncioTestCase):
     async def test_generation_uses_task_id_as_scene_id(self):
-        collection = _FakeCollection()
         task_id = "0123456789abcdef01234567"
 
         with patch("core.task_manager.generate_scene", return_value={}) as generate:
-            await handle_ready_to_generate(collection, {"_id": task_id})
+            generate_legacy_scene_for_task({"_id": task_id})
 
         generate.assert_called_once_with(task_id)
 
 
 class CompileSceneTests(unittest.IsolatedAsyncioTestCase):
     task_id = "0123456789abcdef01234567"
+    now = datetime(2026, 11, 8, 13, 0, tzinfo=timezone.utc)
+
+    def claim(self, result):
+        collection = _FakeCollection([
+            {
+                "_id": self.task_id,
+                "status": "ready_to_compile",
+                "created_at": self.now,
+                "result": result,
+            }
+        ])
+        repository = TaskRepository(
+            collection,
+            worker_id="compiler-a",
+            lease_seconds=60,
+            token_factory=lambda: "compile-token",
+        )
+        task = repository.claim_next_compile(now=self.now)
+        return collection, repository, task
+
+    async def compile(self, result):
+        collection, repository, task = self.claim(result)
+        await handle_ready_to_compile(repository, task, now=self.now)
+        return collection.by_id(self.task_id)
 
     async def test_none_result_sets_structured_error_without_writing(self):
-        collection = _FakeCollection()
+        final = await self.compile(None)
 
-        await handle_ready_to_compile(collection, {"_id": self.task_id, "result": None})
-
-        self.assertEqual(collection.last_update["status"], "error")
-        self.assertEqual(collection.last_update["error"]["code"], "scene_missing")
-        self.assertNotIn("result", collection.last_update)
+        self.assertEqual(final["status"], "error")
+        self.assertEqual(final["error"]["code"], "scene_missing")
 
     async def test_invalid_action_or_resource_sets_structured_error(self):
-        collection = _FakeCollection()
         invalid = generate_scene(self.task_id)
         invalid["dialogue"][0]["target"] = "bg_unknown"
 
-        await handle_ready_to_compile(collection, {"_id": self.task_id, "result": invalid})
+        final = await self.compile(invalid)
 
-        self.assertEqual(collection.last_update["status"], "error")
-        self.assertEqual(collection.last_update["error"]["code"], "scene_contract_invalid")
+        self.assertEqual(final["status"], "error")
+        self.assertEqual(final["error"]["code"], "scene_contract_invalid")
 
     async def test_write_or_replace_failure_sets_structured_error(self):
-        collection = _FakeCollection()
+        collection, repository, task = self.claim(generate_scene(self.task_id))
         with tempfile.TemporaryDirectory() as temp_root:
             with patch("core.task_manager.os.getcwd", return_value=temp_root), patch(
                 "core.task_manager.os.replace", side_effect=OSError("disk unavailable")
             ):
-                await handle_ready_to_compile(
-                    collection,
-                    {"_id": self.task_id, "result": generate_scene(self.task_id)},
-                )
+                await handle_ready_to_compile(repository, task, now=self.now)
 
-        self.assertEqual(collection.last_update["status"], "error")
-        self.assertEqual(collection.last_update["error"]["code"], "scene_write_failed")
+        final = collection.by_id(self.task_id)
+        self.assertEqual(final["status"], "ready_to_compile")
+        self.assertEqual(final["error"]["code"], "scene_write_failed")
+        self.assertTrue(final["error"]["retryable"])
 
     async def test_valid_scene_is_written_atomically_then_marked_done(self):
-        collection = _FakeCollection()
         result = generate_scene(self.task_id)
+        collection, repository, task = self.claim(result)
         with tempfile.TemporaryDirectory() as temp_root:
             with patch("core.task_manager.os.getcwd", return_value=temp_root):
-                await handle_ready_to_compile(
-                    collection,
-                    {"_id": self.task_id, "result": result},
-                )
+                await handle_ready_to_compile(repository, task, now=self.now)
 
             output = Path(temp_root) / "Novel" / "game" / "scenes" / f"scene_{self.task_id}.json"
             self.assertTrue(output.is_file())
@@ -280,40 +285,68 @@ class CompileSceneTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(json.loads(output.read_text(encoding="utf-8"))["scene_id"], self.task_id)
             self.assertEqual(output.read_bytes(), serialize_scene_v1(result))
 
-        self.assertEqual(collection.last_update, {"status": "done"})
+        self.assertEqual(collection.by_id(self.task_id)["status"], "done")
+
+    async def test_expired_compile_worker_cannot_publish_after_reclaim(self):
+        result = generate_scene(self.task_id)
+        collection, stale_repository, stale_task = self.claim(result)
+        reclaim_time = self.now + timedelta(seconds=61)
+        active_repository = TaskRepository(
+            collection,
+            worker_id="compiler-b",
+            lease_seconds=60,
+            token_factory=lambda: "fresh-compile-token",
+        )
+        active_task = active_repository.claim_next_compile(now=reclaim_time)
+        self.assertIsNotNone(active_task)
+
+        with tempfile.TemporaryDirectory() as temp_root:
+            with patch("core.task_manager.os.getcwd", return_value=temp_root), patch(
+                "core.task_manager.os.replace"
+            ) as replace:
+                published = await handle_ready_to_compile(
+                    stale_repository,
+                    stale_task,
+                    now=reclaim_time,
+                )
+            self.assertFalse(published)
+            replace.assert_not_called()
+
+            with patch("core.task_manager.os.getcwd", return_value=temp_root):
+                completed = await handle_ready_to_compile(
+                    active_repository,
+                    active_task,
+                    now=reclaim_time,
+                )
+
+        self.assertTrue(completed)
+        self.assertEqual(collection.by_id(self.task_id)["status"], "done")
 
     async def test_mismatched_scene_id_sets_contract_error(self):
-        collection = _FakeCollection()
-        await handle_ready_to_compile(
-            collection,
-            {"_id": self.task_id, "result": generate_scene("another-task")},
-        )
-        self.assertEqual(collection.last_update["status"], "error")
-        self.assertEqual(collection.last_update["error"]["code"], "scene_contract_invalid")
+        final = await self.compile(generate_scene("another-task"))
+        self.assertEqual(final["status"], "error")
+        self.assertEqual(final["error"]["code"], "scene_contract_invalid")
 
     async def test_malformed_result_sets_contract_error_not_type_error(self):
-        collection = _FakeCollection()
         malformed = generate_scene(self.task_id)
         malformed["dialogue"][0]["target"] = []
-        await handle_ready_to_compile(collection, {"_id": self.task_id, "result": malformed})
-        self.assertEqual(collection.last_update["status"], "error")
-        self.assertEqual(collection.last_update["error"]["code"], "scene_contract_invalid")
+        final = await self.compile(malformed)
+        self.assertEqual(final["status"], "error")
+        self.assertEqual(final["error"]["code"], "scene_contract_invalid")
 
     async def test_nonfinite_metadata_sets_contract_error_before_writing(self):
-        collection = _FakeCollection()
         result = generate_scene(self.task_id)
         result["metadata"] = {"nested": {"value": float("nan")}}
-        await handle_ready_to_compile(collection, {"_id": self.task_id, "result": result})
-        self.assertEqual(collection.last_update["status"], "error")
-        self.assertEqual(collection.last_update["error"]["code"], "scene_contract_invalid")
+        final = await self.compile(result)
+        self.assertEqual(final["status"], "error")
+        self.assertEqual(final["error"]["code"], "scene_contract_invalid")
 
     async def test_oversized_serialized_scene_sets_contract_error_before_writing(self):
-        collection = _FakeCollection()
         result = generate_scene(self.task_id)
         result["metadata"] = {"chunks": ["x" * 128 for _ in range(9000)]}
-        await handle_ready_to_compile(collection, {"_id": self.task_id, "result": result})
-        self.assertEqual(collection.last_update["status"], "error")
-        self.assertEqual(collection.last_update["error"]["code"], "scene_contract_invalid")
+        final = await self.compile(result)
+        self.assertEqual(final["status"], "error")
+        self.assertEqual(final["error"]["code"], "scene_contract_invalid")
 
 
 if __name__ == "__main__":

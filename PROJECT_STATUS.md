@@ -1,10 +1,10 @@
 # Project Status — AI Novel (Diploma)
 
-Дата аудита: **2026-10-19**
+Дата аудита: **2026-11-08**
 
 ## Итог
 
-Проект находится на стадии **работающего локального прототипа отдельных частей**, но не готов к выпуску. Этапы 0–4 Ren'Py-клиента реализованы локально: контракт сцены v1, сохраняемый snapshot, пошаговый cursor, save/load, rollback, History, `SceneProvider`, наблюдаемые ошибки и стабильная autosave-граница покрыты native-тестами. Полный запуск Ren'Py → MongoDB → Python-оркестратор на чистом окружении всё ещё не подтверждён; реальной интеграции с LLM нет.
+Проект находится на стадии **собранного локального прототипа client + Gateway**, но не готов к публичному развёртыванию. Ren'Py-клиент имеет пошаговый playback, save/load/rollback/History, динамический GUI и библиотеку ассетов. Python-оркестратор имеет строгие story/scene contracts, атомарные lease/recovery и двухфазный Gateway `metadata → scene`. Полный запуск Ren'Py → MongoDB → OpenAI-compatible endpoint на чистом окружении ещё не подтверждён.
 
 Принятое направление: **AI Gateway реализуется на Python**, а не на Node.js/TypeScript.
 
@@ -12,19 +12,19 @@
 
 | Компонент | Статус | Подтверждение / ограничение |
 | --- | --- | --- |
-| Ren'Py client | Этапы 0–4 реализованы локально | Одно JSON-действие выполняется за итерацию label-loop; cursor сдвигается после успеха. Save/load, rollback 1/3/10, History, provider/offline states, retry, autosave boundary и fail-closed load имеют regression-покрытие. |
+| Ren'Py client | Функциональный локальный клиент | Пошаговый playback, save/load, rollback, History, provider/offline states, темы, story builder и динамическая библиотека ассетов реализованы. Production provider принимает metadata-first результат до root scene. |
 | MongoDB | Описан в Compose | Настроены MongoDB 7, replica set и именованный volume `mongo_data`. `docker compose config` проходит. Текущий runtime не проверен, потому что Docker daemon остановлен. |
-| Orchestrator (Python) | Реализован как прототип | Подписывается на `tasks`, проверяет v1, атомарно публикует JSON и не ставит `done` при ошибке. Recovery/lease и реальный Compose-run ещё отсутствуют. |
+| Orchestrator (Python) | Gateway и recovery реализованы локально | Polling worker атомарно захватывает generation/compile через lease, восстанавливает просроченную работу, проверяет контракты и публикует JSON только после fsync/replace/reread. Реальный Compose-run ещё не подтверждён. |
 | Demo scene generator | Согласован с v1 | Генерирует только объявленные изображения и поддерживаемые действия; task id используется как `scene_id`. Серия 1000 сцен и 20 unit tests проходят. Это не AI. |
-| Python AI Gateway | Не реализован | Есть контракт сцены, но нет каталога gateway, адаптера LLM, prompt pipeline и retry policy. |
+| Python AI Gateway | Реализована provider-граница | Offline provider включён по умолчанию. OpenAI-compatible adapter выдаёт metadata draft и scene отдельными bounded JSON-вызовами; story id/UI принудительно берутся из доверенного task payload. Реальный endpoint ещё не smoke-tested. |
 | C# compiler | Отсутствует | Упомянут в старой документации, но текущий поток не компилирует `.rpy`; Ren'Py интерпретирует JSON. |
 | Redis | Отсутствует | Упомянут в старом README, текущему прототипу не требуется. |
-| Автоматические тесты | Stage 0–4 full matrix green локально | Ren'Py: JSON `37/37`, lint `PASS`, native testcases `62/62`, `overall_passed=true`, свежих error diagnostics нет. Python: `20/20`. Runner изолирует saves и diagnostics; CI отсутствует. |
+| Автоматические тесты | Локальные gates green | Последний backend suite: Python `71/71`, py_compile и diff-check PASS. Клиентская metadata-first граница и lint проверены focused native-прогоном; прежняя полная client matrix остаётся историческим baseline, CI отсутствует. |
 
 ## Фактический поток данных
 
 1. `Novel/game/tasks.rpy` подключается напрямую к MongoDB и создаёт задачу со статусом `new`.
-2. `orchestrator/core/task_manager.py` получает событие Change Stream.
+2. `orchestrator/core/task_repository.py` атомарно захватывает доступную задачу через lease; polling также подбирает просроченную работу.
 3. Оркестратор проводит задачу через состояния:
 
    ```text
@@ -32,7 +32,7 @@
        → ready_to_compile → done
    ```
 
-4. `orchestrator/core/scene_generator.py` возвращает шаблонный JSON.
+4. Gateway сначала сохраняет валидированные `story_metadata` и durable context, затем выбранный provider формирует сцену; offline provider остаётся безопасным default.
 5. На этапе `ready_to_compile` оркестратор пишет `Novel/game/scenes/scene_<id>.json`.
 6. Ren'Py получает задачу через `SceneProvider`, читает файл, выполняет действия через registry обработчиков, подтверждает `done → consumed` и только затем создаёт стабильную autosave-границу.
 
@@ -63,7 +63,7 @@
 
 - Сборка Docker-образов и запуск контейнеров: Docker daemon не работал во время аудита.
 - Миграция старых `PlaybackState`: реальный `FileLoad` проверен, но несовместимые версии намеренно отклоняются fail-closed и отправляют игрока в главное меню.
-- Вызов реальной LLM: интеграции нет.
+- Реальный вызов настроенного OpenAI-compatible endpoint не выполнялся; unit tests используют fake transport и не выходят в сеть.
 - Сквозное восстановление worker после падения и реальный Compose/MongoDB lifecycle; локальные клиентские offline/invalid-scene состояния проверены fixtures и отключённым портом.
 
 `docker compose config` также сообщает, что ключ верхнего уровня `version` устарел и игнорируется современным Compose.
@@ -91,11 +91,11 @@ MongoDB публикует `27017:27017`, запускается с `--bind_ip_a
 
 **Нужно:** до любого нелокального развёртывания закрыть внешний порт или ограничить bind address, включить аутентификацию и убрать прямой доступ Ren'Py к базе за API/локальный адаптер.
 
-### Высокий — обработка задач не восстанавливается после сбоев
+### Исправлено локально — обработка задач восстанавливается после сбоев
 
-Оркестратор реагирует только на новые Change Stream events и не выполняет стартовый sweep. Захват задачи не атомарный. Задача может навсегда остаться в `generating` или другом промежуточном статусе после падения процесса. Нет lease, attempts, deadline или retry policy.
+`TaskRepository` использует `find_one_and_update`, owner/token lease, attempt, retry_at и startup promotion. Просроченные generation/compile задачи повторно захватываются; stale token не может сохранить результат, завершить задачу или заменить файл после reclaim.
 
-**Нужно:** добавить атомарный claim через `find_one_and_update`, поля `attempt`, `lease_until`, `worker_id`, обработку timeout и восстановление незавершённых задач при старте.
+**Ограничение:** поведение подтверждено unit/in-memory tests, но ещё не проверено принудительным падением worker на реальной MongoDB.
 
 ### Средний — контракт v1 реализован в двух средах
 
@@ -107,11 +107,11 @@ Ren'Py проверяет загружаемый JSON и реальные объ
 
 `handle_ready_to_compile()` проверяет v1 и соответствие task id, пишет временный файл в целевом каталоге, выполняет `fsync`/`os.replace`, перечитывает результат и только затем ставит `done`. Ошибки получают структурированный статус `error`. Сквозная проверка на реальной MongoDB ещё не выполнена.
 
-### Средний — синхронный PyMongo находится внутри asyncio-кода
+### Средний — синхронный PyMongo используется polling-worker
 
-`collection.watch()` и CRUD-вызовы блокируют event loop. `await asyncio.create_task(...)` фактически сохраняет последовательную обработку и не даёт полезного параллелизма.
+CRUD-вызовы PyMongo синхронны, а текущий worker намеренно обрабатывает ограниченное число задач последовательно. Это упрощает lease-семантику, но ограничивает throughput.
 
-**Нужно:** выбрать один подход: обычный синхронный worker либо асинхронный MongoDB driver/адаптер с ограниченной конкуренцией.
+**Нужно:** перед масштабированием измерить нагрузку и выбрать несколько lease-workers либо асинхронный MongoDB adapter с ограниченной конкуренцией.
 
 ### Исправлено локально — ошибки Ren'Py получают наблюдаемую границу
 
@@ -146,12 +146,12 @@ Ren'Py проверяет загружаемый JSON и реальные объ
 
 ## Рекомендуемый порядок стабилизации
 
-Baseline-коммиты и безопасные ignore-правила созданы; client и backend опубликованы в ветках `main`. Этапы 0–4 клиента реализованы; следующий клиентский шаг — Этап 5, единый кастомный GUI. Серверный параллельный шаг — recovery/lease и реальный end-to-end smoke.
+Client и backend опубликованы отдельными репозиториями. Клиентский GUI, asset library, provider states и metadata-first порт реализованы; backend Gateway, lease/recovery и offline provider также реализованы локально. Следующая контрольная точка — воспроизводимый end-to-end smoke на реальной MongoDB и настроенном OpenAI-compatible endpoint.
 
-1. Зафиксировать дизайн-систему и реализовать кастомный GUI поверх готовых playback/provider states.
-2. Добавить recovery/lease/retry в обработку задач.
-3. Поднять Compose и выполнить воспроизводимый end-to-end smoke test.
-4. Реализовать Python AI Gateway поверх проверенного контракта.
+1. Поднять Compose и выполнить воспроизводимый deterministic end-to-end smoke test.
+2. Подключить выбранный OpenAI-compatible endpoint и записать metadata-first smoke без раскрытия секрета.
+3. Проверить reclaim принудительным завершением worker между metadata checkpoint и scene result.
+4. Закрыть прямой внешний доступ к MongoDB до любого нелокального развёртывания.
 5. Добавить music только вместе с handler и реальными ресурсами.
 6. Обновить вторичные документы и добавить CI.
 
