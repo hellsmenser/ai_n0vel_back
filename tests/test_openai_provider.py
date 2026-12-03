@@ -106,7 +106,7 @@ class OpenAICompatibleProviderTests(unittest.TestCase):
         )
         self.assertEqual(
             scene_call["headers"]["Idempotency-Key"],
-            "task-1:scene:scene-v1",
+            "task-1:scene:scene-v2",
         )
         self.assertEqual(metadata_call["headers"]["Authorization"], "Bearer secret-token")
         self.assertEqual(metadata_call["body"]["response_format"], {"type": "json_object"})
@@ -115,6 +115,40 @@ class OpenAICompatibleProviderTests(unittest.TestCase):
             user_payload["untrusted_input"]["story_request"]["version"], 1
         )
         self.assertNotIn("secret-token", json.dumps(metadata_call["body"]))
+
+    def test_scene_prompt_describes_choice_and_previous_choice(self):
+        scene = {
+            "schema_version": 1,
+            "scene_id": "task-choice",
+            "characters": {},
+            "dialogue": [{"type": "return"}],
+        }
+        transport = _RecordingTransport([_envelope(scene)])
+        provider = self.provider(transport)
+        context = build_story_context("queue-1", make_story_request())
+        context["previous_choice"] = {
+            "scene_id": "previous-task",
+            "choice_id": "investigation_route",
+            "option_id": "archives",
+            "option_text": "Check the archives.",
+        }
+
+        provider.generate_scene("task-choice", context)
+
+        call = transport.calls[0]
+        system_prompt = call["body"]["messages"][0]["content"].lower()
+        self.assertIn("choice", system_prompt)
+        self.assertIn("previous_choice", system_prompt)
+        self.assertIn("lowercase snake/kebab", system_prompt)
+        self.assertIn("at most 64", system_prompt)
+        self.assertIn("2 to 6 options", system_prompt)
+        self.assertIn("at most 500", system_prompt)
+        self.assertIn("exactly id and nonblank text", system_prompt)
+        user_payload = json.loads(call["body"]["messages"][1]["content"])
+        self.assertEqual(
+            user_payload["untrusted_input"]["story_context"]["previous_choice"],
+            context["previous_choice"],
+        )
 
     def test_rejects_duplicate_or_oversized_provider_json(self):
         duplicate_content = (

@@ -30,6 +30,7 @@ ALLOWED_ACTIONS = {
     "pause",
     "jump",
     "return",
+    "choice",
 }
 
 
@@ -80,6 +81,80 @@ class SceneGeneratorContractTests(unittest.TestCase):
 
 
 class SceneContractParityTests(unittest.TestCase):
+    def test_terminal_choice_action_is_accepted(self):
+        scene = {
+            "schema_version": 1,
+            "scene_id": "choice-scene",
+            "characters": {},
+            "dialogue": [
+                {
+                    "type": "choice",
+                    "choice_id": "investigation_route",
+                    "options": [
+                        {"id": "archives", "text": "Check the archives."},
+                        {"id": "station", "text": "Return to the station."},
+                    ],
+                }
+            ],
+        }
+
+        self.assertIs(validate_scene_v1(scene), scene)
+        self.assertEqual(
+            json.loads(serialize_scene_v1(scene).decode("utf-8")),
+            scene,
+        )
+
+    def test_choice_is_unique_terminal_and_bounded(self):
+        valid_choice = {
+            "type": "choice",
+            "choice_id": "route_1",
+            "options": [
+                {"id": "left", "text": "Take the left path."},
+                {"id": "right", "text": "Take the right path."},
+            ],
+        }
+        invalid_dialogues = [
+            [deepcopy(valid_choice), {"type": "return"}],
+            [deepcopy(valid_choice), deepcopy(valid_choice)],
+        ]
+        invalid_choices = [
+            {**deepcopy(valid_choice), "choice_id": "Route"},
+            {**deepcopy(valid_choice), "choice_id": "x" * 65},
+            {**deepcopy(valid_choice), "options": valid_choice["options"][:1]},
+            {
+                **deepcopy(valid_choice),
+                "options": [
+                    {"id": "option_{}".format(index), "text": "Option"}
+                    for index in range(7)
+                ],
+            },
+            {
+                **deepcopy(valid_choice),
+                "options": [
+                    {"id": "same", "text": "First"},
+                    {"id": "same", "text": "Second"},
+                ],
+            },
+        ]
+
+        for dialogue in invalid_dialogues:
+            with self.subTest(dialogue=dialogue), self.assertRaises(SceneContractError):
+                validate_scene_v1({
+                    "schema_version": 1,
+                    "scene_id": "invalid-choice-order",
+                    "characters": {},
+                    "dialogue": dialogue,
+                })
+
+        for choice in invalid_choices:
+            with self.subTest(choice=choice), self.assertRaises(SceneContractError):
+                validate_scene_v1({
+                    "schema_version": 1,
+                    "scene_id": "invalid-choice-shape",
+                    "characters": {},
+                    "dialogue": [choice],
+                })
+
     def test_schema_version_requires_integer_not_float_or_boolean(self):
         for version in (1.0, True):
             scene = generate_scene("schema-type")

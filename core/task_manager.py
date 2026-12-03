@@ -40,6 +40,7 @@ DEFAULT_POLL_INTERVAL_SECONDS = 0.5
 DEFAULT_RETRY_DELAY_SECONDS = 1.0
 MAX_PROVIDER_ATTEMPTS = 5
 MAX_PROVIDER_RETRY_DELAY_SECONDS = 60.0
+_CHECKPOINT_UNSET = object()
 
 
 def _payload_ui(task):
@@ -121,6 +122,119 @@ def _find_story_context(collection, payload):
     if isinstance(root, dict):
         return root.get("story_context")
     return None
+
+
+def _canonical_previous_choice(collection, payload):
+    """Validate a successor's choice handoff and return provider-only context.
+
+    The client carries identifiers only.  Human-readable option text is always
+    recovered from the already validated predecessor scene, so task payloads
+    cannot rewrite the branch that the provider sees.
+    """
+    previous = payload.get("previous")
+    selected = payload.get("previous_choice")
+    if previous is None:
+        if selected is not None:
+            raise StoryContextError("root Gateway task cannot have previous_choice")
+        return None
+
+    predecessor = collection.find_one({"_id": _previous_object_id(previous)})
+    if not isinstance(predecessor, dict):
+        if selected is not None:
+            raise StoryContextError("previous_choice predecessor task does not exist")
+        return None
+
+    result = predecessor.get("result")
+    raw_dialogue = result.get("dialogue") if isinstance(result, dict) else None
+    raw_terminal = raw_dialogue[-1] if isinstance(raw_dialogue, list) and raw_dialogue else None
+    if not isinstance(raw_terminal, dict) or raw_terminal.get("type") != "choice":
+        if selected is not None:
+            raise StoryContextError(
+                "previous_choice requires a terminal predecessor choice"
+            )
+        return None
+
+    try:
+        predecessor_context = _validate_context_checkpoint(predecessor)
+        if predecessor_context is None:
+            raise StoryContextError("predecessor story checkpoint is missing")
+    except (
+        KeyError,
+        StoryContextError,
+        StoryMetadataError,
+        TypeError,
+        ValueError,
+    ) as error:
+        raise StoryContextError(
+            "predecessor choice requires a valid story_context"
+        ) from error
+    predecessor_payload = predecessor.get("payload")
+    if (
+        not isinstance(predecessor_payload, dict)
+        or predecessor_payload.get("queue_session_id") != payload.get("queue_session_id")
+        or predecessor_context["story_id"] != payload.get("queue_session_id")
+    ):
+        raise StoryContextError(
+            "predecessor story context does not match queue_session_id"
+        )
+
+    terminal_choice = None
+    if result is not None:
+        try:
+            validated_result = _validate_scene_result(
+                predecessor["_id"],
+                result,
+                predecessor_context,
+            )
+        except (SceneContractError, StoryContextError, TypeError, ValueError) as error:
+            raise StoryContextError("predecessor scene contract is invalid") from error
+        if validated_result["dialogue"]:
+            candidate = validated_result["dialogue"][-1]
+            if candidate.get("type") == "choice":
+                terminal_choice = candidate
+
+    if terminal_choice is None:
+        if selected is not None:
+            raise StoryContextError(
+                "previous_choice requires a terminal predecessor choice"
+            )
+        return None
+
+    if predecessor.get("status") != "consumed":
+        raise StoryContextError(
+            "predecessor choice must be consumed before generating its successor"
+        )
+    if not isinstance(selected, dict) or set(selected) != {"choice_id", "option_id"}:
+        raise StoryContextError(
+            "successor of a choice requires previous_choice identifiers"
+        )
+    choice_id = selected.get("choice_id")
+    option_id = selected.get("option_id")
+    if choice_id != terminal_choice["choice_id"]:
+        raise StoryContextError("previous_choice.choice_id does not match predecessor")
+
+    option = next(
+        (item for item in terminal_choice["options"] if item["id"] == option_id),
+        None,
+    )
+    if option is None:
+        raise StoryContextError("previous_choice.option_id is not a predecessor option")
+
+    resolution = predecessor.get("choice_resolution")
+    canonical = {
+        "scene_id": str(predecessor["_id"]),
+        "choice_id": choice_id,
+        "option_id": option_id,
+        "option_text": option["text"],
+    }
+    if not isinstance(resolution, dict):
+        raise StoryContextError("predecessor choice_resolution is missing")
+    if set(resolution) != set(canonical) or resolution != canonical:
+        raise StoryContextError(
+            "predecessor choice_resolution does not exactly match the selected option"
+        )
+
+    return canonical
 
 
 def _validate_context_checkpoint(task):
@@ -295,6 +409,10 @@ async def handle_ready_to_generate(repository, task, provider=None, *, now=None)
         )
 
     try:
+        previous_choice = _canonical_previous_choice(
+            repository.collection,
+            payload,
+        )
         story_context = _validate_context_checkpoint(task)
         if story_context is None:
             if previous is None:
@@ -349,6 +467,29 @@ async def handle_ready_to_generate(repository, task, provider=None, *, now=None)
         elif story_context["story_id"] != queue_session_id:
             raise StoryContextError(
                 "saved story context does not match queue_session_id"
+            )
+
+        saved_previous_choice = task.get(
+            "previous_choice_context",
+            _CHECKPOINT_UNSET,
+        )
+        if previous_choice is None:
+            if saved_previous_choice is not _CHECKPOINT_UNSET:
+                raise StoryContextError(
+                    "saved previous_choice_context has no predecessor choice"
+                )
+        elif saved_previous_choice is _CHECKPOINT_UNSET:
+            if not repository.save_previous_choice_context(
+                task_id,
+                token,
+                previous_choice,
+                now=now,
+            ):
+                return False
+            task["previous_choice_context"] = deepcopy(previous_choice)
+        elif saved_previous_choice != previous_choice:
+            raise StoryContextError(
+                "predecessor choice changed after the successor checkpoint"
             )
     except StoryRequestError as error:
         return repository.fail(
@@ -425,6 +566,9 @@ async def handle_ready_to_generate(repository, task, provider=None, *, now=None)
         return repository.finalize_generation(task_id, token, scene, now=now)
 
     metadata = story_context["story_metadata"]
+    provider_context = deepcopy(story_context)
+    if previous_choice is not None:
+        provider_context["previous_choice"] = previous_choice
     if not repository.renew(task_id, token, now=now):
         return False
     try:
@@ -433,7 +577,7 @@ async def handle_ready_to_generate(repository, task, provider=None, *, now=None)
             _provider_scene(
                 gateway,
                 task_id,
-                story_context,
+                provider_context,
                 metadata.get("ui"),
             ),
             story_context,

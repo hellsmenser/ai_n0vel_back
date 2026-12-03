@@ -20,7 +20,7 @@ from core.gateway import (
 
 
 METADATA_PROMPT_VERSION = "story-metadata-v1"
-SCENE_PROMPT_VERSION = "scene-v1"
+SCENE_PROMPT_VERSION = "scene-v2"
 MAX_PROVIDER_RESPONSE_BYTES = 1024 * 1024
 MAX_PROVIDER_REQUEST_BYTES = 1024 * 1024
 
@@ -158,7 +158,14 @@ class OpenAICompatibleJsonProvider(GatewayProvider):
                 "You generate one Ren'Py-independent visual-novel scene contract v1. "
                 "Return exactly one JSON object with schema_version=1, scene_id copied "
                 "exactly, characters, dialogue, and optional name/metadata/ui. Allowed "
-                "actions are scene, show, line, pause, transition, animate, jump, return. "
+                "actions are scene, show, line, pause, transition, animate, jump, return, "
+                "and choice. A choice, when used, must be the final action and occur at "
+                "most once. It has exactly type, choice_id and options; choice_id and each "
+                "option id are lowercase snake/kebab identifiers of at most 64 characters. "
+                "Provide 2 to 6 options, each with exactly id and nonblank text of at most "
+                "500 characters; option ids must be unique. "
+                "When story_context.previous_choice exists, continue from that selected "
+                "option and do not reinterpret its identifiers or option_text. "
                 "Use scene targets only from allowed_background_resources and show/animate "
                 "targets only from allowed_character_resources. show transform supports "
                 "slot far_left/left/center/right/far_right, yalign, alpha, flip; slot and "

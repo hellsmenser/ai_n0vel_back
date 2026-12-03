@@ -211,6 +211,27 @@ class TaskRepository:
         )
         return self._matched(result)
 
+    def save_previous_choice_context(
+        self,
+        task_id,
+        lease_token,
+        previous_choice_context,
+        *,
+        now=None,
+    ):
+        """Checkpoint the canonical predecessor branch under the current lease."""
+        now = now or _utcnow()
+        result = self.collection.update_one(
+            self._owned_filter(task_id, lease_token, now),
+            {
+                "$set": {
+                    "previous_choice_context": previous_choice_context,
+                    "updated_at": now,
+                }
+            },
+        )
+        return self._matched(result)
+
     def finalize_generation(self, task_id, lease_token, result_document, *, now=None):
         """Publish a generated result only for the current lease owner."""
         now = now or _utcnow()

@@ -19,7 +19,7 @@
 | Python AI Gateway | Реализована provider-граница | Offline provider включён по умолчанию. OpenAI-compatible adapter выдаёт metadata draft и scene отдельными bounded JSON-вызовами; story id/UI принудительно берутся из доверенного task payload. Реальный endpoint ещё не smoke-tested. |
 | C# compiler | Отсутствует | Упомянут в старой документации, но текущий поток не компилирует `.rpy`; Ren'Py интерпретирует JSON. |
 | Redis | Отсутствует | Упомянут в старом README, текущему прототипу не требуется. |
-| Автоматические тесты | Локальные gates green | Последний backend suite: Python `71/71`, py_compile и diff-check PASS. Клиентская metadata-first граница и lint проверены focused native-прогоном; прежняя полная client matrix остаётся историческим baseline, CI отсутствует. |
+| Автоматические тесты | Локальные gates green | Последний backend suite: Python `82/82`, py_compile и diff-check PASS. Клиентская metadata-first/terminal-choice граница и lint проверены focused native-прогоном; прежняя полная client matrix остаётся историческим baseline, CI отсутствует. |
 
 ## Фактический поток данных
 
@@ -32,7 +32,7 @@
        → ready_to_compile → done
    ```
 
-4. Gateway сначала сохраняет валидированные `story_metadata` и durable context, затем выбранный provider формирует сцену; offline provider остаётся безопасным default.
+4. Gateway сначала сохраняет валидированные `story_metadata` и durable context, затем выбранный provider формирует сцену; offline provider остаётся безопасным default. Terminal `choice` блокирует создание successor до подтверждения игрока: клиент сохраняет полный `choice_resolution`, а backend связывает его с той же историей и восстанавливает канонический текст варианта из predecessor scene.
 5. На этапе `ready_to_compile` оркестратор пишет `Novel/game/scenes/scene_<id>.json`.
 6. Ren'Py получает задачу через `SceneProvider`, читает файл, выполняет действия через registry обработчиков, подтверждает `done → consumed` и только затем создаёт стабильную autosave-границу.
 

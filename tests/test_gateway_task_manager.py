@@ -17,6 +17,7 @@ from core.gateway import (
 )
 from core.task_manager import handle_ready_to_generate, run_task_manager_iteration
 from core.task_repository import TaskRepository
+from core.story_contract import build_story_context
 from tests.test_gateway_contract import make_story_request
 from tests.test_task_repository import _FakeCollection
 
@@ -131,6 +132,60 @@ class GatewayTaskManagerTests(unittest.IsolatedAsyncioTestCase):
         }
         task.update(overrides)
         return task
+
+    @staticmethod
+    def choice_result(scene_id):
+        return {
+            "schema_version": 1,
+            "scene_id": scene_id,
+            "characters": {},
+            "dialogue": [
+                {
+                    "type": "choice",
+                    "choice_id": "investigation_route",
+                    "options": [
+                        {"id": "archives", "text": "Check the archives."},
+                        {"id": "station", "text": "Return to the station."},
+                    ],
+                }
+            ],
+        }
+
+    @staticmethod
+    def choice_resolution(
+        scene_id,
+        option_id="archives",
+        option_text="Check the archives.",
+    ):
+        return {
+            "scene_id": scene_id,
+            "choice_id": "investigation_route",
+            "option_id": option_id,
+            "option_text": option_text,
+        }
+
+    async def predecessor_and_successor(self, previous_choice=None, resolution=None):
+        root_collection = _FakeCollection([self.root_task()])
+        predecessor = await self.claim_and_handle(root_collection)
+        predecessor["status"] = "consumed"
+        predecessor["result"] = self.choice_result(self.root_id)
+        if resolution is not None:
+            predecessor["choice_resolution"] = deepcopy(resolution)
+
+        successor_id = "fedcba987654321001234567"
+        payload = {
+            "queue_session_id": "queue-1",
+            "previous": self.root_id,
+        }
+        if previous_choice is not None:
+            payload["previous_choice"] = deepcopy(previous_choice)
+        successor = {
+            "_id": successor_id,
+            "status": "ready_to_generate",
+            "created_at": NOW,
+            "payload": payload,
+        }
+        return _FakeCollection([predecessor, successor]), successor_id
 
     @staticmethod
     def repository(collection, *, token="lease-token"):
@@ -395,6 +450,206 @@ class GatewayTaskManagerTests(unittest.IsolatedAsyncioTestCase):
         )
 
         self.assertEqual(collection.by_id(successor_id)["status"], "generated")
+
+    async def test_successor_provider_receives_canonical_predecessor_choice(self):
+        selected = {
+            "choice_id": "investigation_route",
+            "option_id": "archives",
+        }
+        collection, successor_id = await self.predecessor_and_successor(
+            previous_choice=selected,
+            resolution=self.choice_resolution(self.root_id),
+        )
+        provider = _TwoPhaseProvider()
+
+        final = await self.claim_and_handle(collection, provider)
+
+        self.assertEqual(final["status"], "generated")
+        self.assertEqual(len(provider.scene_calls), 1)
+        provider_context = provider.scene_calls[0][1]
+        self.assertEqual(provider_context["previous_choice"], {
+            "scene_id": self.root_id,
+            "choice_id": "investigation_route",
+            "option_id": "archives",
+            "option_text": "Check the archives.",
+        })
+        self.assertNotIn("previous_choice", final["story_context"])
+        self.assertEqual(final["payload"]["previous_choice"], selected)
+        self.assertEqual(final["_id"], successor_id)
+
+    async def test_linear_predecessor_omits_previous_choice_from_provider_context(self):
+        root_collection = _FakeCollection([self.root_task()])
+        predecessor = await self.claim_and_handle(root_collection)
+        predecessor["status"] = "done"
+        predecessor["result"] = {
+            "schema_version": 1,
+            "scene_id": self.root_id,
+            "characters": {},
+            "dialogue": [{"type": "return"}],
+        }
+        successor_id = "fedcba987654321001234567"
+        successor = {
+            "_id": successor_id,
+            "status": "ready_to_generate",
+            "created_at": NOW,
+            "payload": {
+                "queue_session_id": "queue-1",
+                "previous": self.root_id,
+            },
+        }
+        collection = _FakeCollection([predecessor, successor])
+        provider = _TwoPhaseProvider()
+
+        final = await self.claim_and_handle(collection, provider)
+
+        self.assertEqual(final["status"], "generated")
+        self.assertEqual(len(provider.scene_calls), 1)
+        self.assertNotIn("previous_choice", provider.scene_calls[0][1])
+
+    async def test_unknown_previous_choice_is_rejected_before_provider_call(self):
+        selection = {
+            "choice_id": "investigation_route",
+            "option_id": "unknown_option",
+        }
+        collection, _ = await self.predecessor_and_successor(
+            previous_choice=selection,
+            resolution=self.choice_resolution(
+                self.root_id,
+                option_id="unknown_option",
+                option_text="Unknown option",
+            ),
+        )
+        provider = _TwoPhaseProvider()
+
+        final = await self.claim_and_handle(collection, provider)
+
+        self.assertEqual(final["status"], "error")
+        self.assertFalse(final["error"]["retryable"])
+        self.assertEqual(provider.scene_calls, [])
+
+    async def test_conflicting_previous_choice_is_rejected_before_provider_call(self):
+        collection, _ = await self.predecessor_and_successor(
+            previous_choice={
+                "choice_id": "investigation_route",
+                "option_id": "archives",
+            },
+            resolution={
+                "scene_id": self.root_id,
+                "choice_id": "investigation_route",
+                "option_id": "station",
+                "option_text": "Return to the station.",
+            },
+        )
+        provider = _TwoPhaseProvider()
+
+        final = await self.claim_and_handle(collection, provider)
+
+        self.assertEqual(final["status"], "error")
+        self.assertFalse(final["error"]["retryable"])
+        self.assertEqual(provider.scene_calls, [])
+
+    async def test_choice_rejects_cross_story_predecessor_with_cached_context(self):
+        selected = {
+            "choice_id": "investigation_route",
+            "option_id": "archives",
+        }
+        collection, successor_id = await self.predecessor_and_successor(
+            previous_choice=selected,
+            resolution=self.choice_resolution(self.root_id),
+        )
+        predecessor = collection.by_id(self.root_id)
+        successor = collection.by_id(successor_id)
+        successor["story_context"] = deepcopy(predecessor["story_context"])
+        successor["story_metadata"] = deepcopy(predecessor["story_metadata"])
+        predecessor["story_context"]["story_id"] = "queue-2"
+        predecessor["story_context"]["story_metadata"]["story_id"] = "queue-2"
+        predecessor["story_metadata"]["story_id"] = "queue-2"
+        provider = _TwoPhaseProvider()
+
+        final = await self.claim_and_handle(collection, provider)
+
+        self.assertEqual(final["status"], "error")
+        self.assertEqual(final["error"]["code"], "story_context_invalid")
+        self.assertEqual(provider.scene_calls, [])
+
+    async def test_choice_checkpoint_rejects_changed_predecessor_on_retry(self):
+        selected = {
+            "choice_id": "investigation_route",
+            "option_id": "archives",
+        }
+        collection, successor_id = await self.predecessor_and_successor(
+            previous_choice=selected,
+            resolution=self.choice_resolution(self.root_id),
+        )
+        provider = _TwoPhaseProvider(fail_scene_once=True)
+
+        first = await self.claim_and_handle(collection, provider)
+
+        self.assertEqual(first["status"], "ready_to_generate")
+        self.assertEqual(
+            first["previous_choice_context"],
+            self.choice_resolution(self.root_id),
+        )
+        predecessor = collection.by_id(self.root_id)
+        predecessor["result"]["dialogue"][-1]["options"][0]["text"] = "Changed text."
+        predecessor["choice_resolution"]["option_text"] = "Changed text."
+
+        final = await self.claim_and_handle(
+            collection,
+            provider,
+            now=NOW + timedelta(seconds=2),
+        )
+
+        self.assertEqual(final["_id"], successor_id)
+        self.assertEqual(final["status"], "error")
+        self.assertEqual(final["error"]["code"], "story_context_invalid")
+        self.assertEqual(len(provider.scene_calls), 1)
+
+    async def test_choice_resolution_requires_exact_canonical_snapshot(self):
+        canonical = self.choice_resolution(self.root_id)
+        malformed = [
+            {key: value for key, value in canonical.items() if key != "scene_id"},
+            {**canonical, "extra": True},
+            {**canonical, "scene_id": "fedcba987654321001234567"},
+            {**canonical, "option_text": "Rewritten text."},
+        ]
+        selected = {
+            "choice_id": "investigation_route",
+            "option_id": "archives",
+        }
+
+        for resolution in malformed:
+            with self.subTest(resolution=resolution):
+                collection, _ = await self.predecessor_and_successor(
+                    previous_choice=selected,
+                    resolution=resolution,
+                )
+                provider = _TwoPhaseProvider()
+
+                final = await self.claim_and_handle(collection, provider)
+
+                self.assertEqual(final["status"], "error")
+                self.assertEqual(final["error"]["code"], "story_context_invalid")
+                self.assertEqual(provider.scene_calls, [])
+
+    async def test_deterministic_one_cast_successor_depends_on_choice(self):
+        context = build_story_context("queue-1", make_story_request())
+        archives = deepcopy(context)
+        archives["previous_choice"] = self.choice_resolution(self.root_id)
+        station = deepcopy(context)
+        station["previous_choice"] = self.choice_resolution(
+            self.root_id,
+            option_id="station",
+            option_text="Return to the station.",
+        )
+        provider = DeterministicTemplateProvider()
+
+        archives_scene = provider.generate_scene("same-scene", archives)
+        station_scene = provider.generate_scene("same-scene", station)
+
+        self.assertNotEqual(archives_scene["dialogue"], station_scene["dialogue"])
+        self.assertIn("Check the archives.", str(archives_scene["dialogue"]))
+        self.assertIn("Return to the station.", str(station_scene["dialogue"]))
 
     async def test_invalid_previous_becomes_structured_error_not_loop_exception(self):
         task = {

@@ -128,7 +128,7 @@ python -m py_compile core\gateway.py core\story_contract.py core\openai_provider
 python -m unittest discover -v
 ```
 
-Текущий suite: `71/71`; он покрывает story/scene contracts, двухфазный Gateway, bounded JSON adapter, atomic claim/lease/recovery, capped retry, безопасную публикацию, optional UI и фиксированные слоты персонажей. Unit suite не выполняет сетевых запросов.
+Текущий suite: `82/82`; он покрывает story/scene contracts, двухфазный Gateway, bounded JSON adapter, atomic claim/lease/recovery, capped retry, безопасную публикацию, optional UI, фиксированные слоты персонажей и terminal `choice`. Клиент создаёт successor только после выбора; predecessor хранит полный `choice_resolution`, а backend проверяет историю и канонизирует текст выбранного варианта из валидированной предыдущей сцены. Unit suite не выполняет сетевых запросов.
 
 Невалидный/отсутствующий результат и ошибка записи переводят задачу в `error` со структурированным кодом. Статус `done` устанавливается только после проверки контракта, атомарной записи, повторного чтения и проверки `scene_id == task_id`. Действие `music` намеренно не генерируется до появления handler и аудиоресурсов в клиенте.
 

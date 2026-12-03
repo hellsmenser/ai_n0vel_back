@@ -11,13 +11,18 @@ CHARACTER_IMAGES = {
 }
 ALLOWED_ROOT_KEYS = {"schema_version", "scene_id", "name", "metadata", "ui", "characters", "dialogue"}
 ALLOWED_UI_KEYS = {"theme_id", "palette_id", "font_pack_id"}
-ALLOWED_ACTION_TYPES = {"line", "scene", "show", "animate", "transition", "pause", "jump", "return"}
+ALLOWED_ACTION_TYPES = {
+    "line", "scene", "show", "animate", "transition", "pause", "jump", "return", "choice",
+}
 CHARACTER_SLOTS = {"far_left", "left", "center", "right", "far_right"}
 MAX_DIALOGUE_ACTIONS = 500
 MAX_CHARACTERS = 64
 MAX_IDENTIFIER_LENGTH = 256
 MAX_UI_IDENTIFIER_LENGTH = 64
 MAX_TEXT_LENGTH = 4000
+MAX_CHOICE_TEXT_LENGTH = 500
+MAX_CHOICE_OPTIONS = 6
+MAX_CHOICE_IDENTIFIER_LENGTH = 64
 MAX_GENERIC_STRING_LENGTH = 4096
 MAX_SCENE_DEPTH = 20
 MAX_SCENE_NODES = 10000
@@ -26,6 +31,7 @@ PRODUCTION_JUMP_LABELS = {"next_scene"}
 JSON_INDENT = 2
 JSON_SEPARATORS = (",", ": ")
 UI_IDENTIFIER_PATTERN = re.compile(r"^[a-z][a-z0-9]*(?:[_-][a-z0-9]+)*$")
+CHOICE_IDENTIFIER_PATTERN = UI_IDENTIFIER_PATTERN
 
 
 class SceneContractError(ValueError):
@@ -94,6 +100,18 @@ def _validate_ui(ui):
                 f"scene.ui.{key} must be a lowercase identifier up to "
                 f"{MAX_UI_IDENTIFIER_LENGTH} characters"
             )
+
+
+def _validate_choice_identifier(value, path):
+    if (
+        not isinstance(value, str)
+        or len(value) > MAX_CHOICE_IDENTIFIER_LENGTH
+        or CHOICE_IDENTIFIER_PATTERN.fullmatch(value) is None
+    ):
+        _fail(
+            f"{path} must be a lowercase identifier up to "
+            f"{MAX_CHOICE_IDENTIFIER_LENGTH} characters"
+        )
 
 
 def _validate_resource_target(value, path, resources, message):
@@ -179,6 +197,35 @@ def _validate_action(action, index, characters, background_images, character_ima
         _validate_identifier(action["target"], f"{path}.target")
         if action["target"] not in PRODUCTION_JUMP_LABELS:
             _fail(f"{path}.target is not an approved production label")
+    elif action_type == "choice":
+        _require_keys(
+            action,
+            {"type", "choice_id", "options"},
+            common | {"choice_id", "options"},
+            path,
+        )
+        _validate_choice_identifier(action["choice_id"], f"{path}.choice_id")
+        options = action["options"]
+        if not isinstance(options, list) or not 2 <= len(options) <= MAX_CHOICE_OPTIONS:
+            _fail(f"{path}.options must contain from 2 to {MAX_CHOICE_OPTIONS} options")
+        option_ids = set()
+        for option_index, option in enumerate(options):
+            option_path = f"{path}.options[{option_index}]"
+            _require_keys(option, {"id", "text"}, {"id", "text"}, option_path)
+            _validate_choice_identifier(option["id"], f"{option_path}.id")
+            if option["id"] in option_ids:
+                _fail(f"{path}.options IDs must be unique")
+            option_ids.add(option["id"])
+            text = option["text"]
+            if (
+                not isinstance(text, str)
+                or not text.strip()
+                or len(text) > MAX_CHOICE_TEXT_LENGTH
+            ):
+                _fail(
+                    f"{option_path}.text must be a non-empty string up to "
+                    f"{MAX_CHOICE_TEXT_LENGTH} characters"
+                )
     else:
         _require_keys(action, {"type"}, common, path)
     if "metadata" in action and not isinstance(action["metadata"], dict):
@@ -216,6 +263,15 @@ def validate_scene_v1(scene, background_images=None, character_images=None):
         _fail(f"scene.dialogue must contain at most {MAX_DIALOGUE_ACTIONS} actions")
     for index, action in enumerate(dialogue):
         _validate_action(action, index, characters, backgrounds, characters_resources)
+    choice_indexes = [
+        index
+        for index, action in enumerate(dialogue)
+        if isinstance(action, dict) and action.get("type") == "choice"
+    ]
+    if len(choice_indexes) > 1:
+        _fail("scene.dialogue must contain at most one choice action")
+    if choice_indexes and choice_indexes[0] != len(dialogue) - 1:
+        _fail("scene.dialogue choice action must be terminal")
     return scene
 
 

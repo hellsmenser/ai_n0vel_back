@@ -88,6 +88,7 @@ class DeterministicTemplateProvider(GatewayProvider):
                 }
             )
 
+        previous_choice = story_context.get("previous_choice")
         synopsis = metadata["synopsis"] or "The story begins."
         dialogue.append(
             {
@@ -96,12 +97,23 @@ class DeterministicTemplateProvider(GatewayProvider):
                 "text": synopsis,
             }
         )
+        if len(visible) == 1 and isinstance(previous_choice, dict):
+            dialogue.append(
+                {
+                    "type": "line",
+                    "speaker": visible[0]["character_id"],
+                    "text": "I chose: {}".format(previous_choice["option_text"]),
+                }
+            )
         if len(visible) > 1:
+            continuation = "Then we should decide what happens next."
+            if isinstance(previous_choice, dict):
+                continuation = "We chose: {}".format(previous_choice["option_text"])
             dialogue.append(
                 {
                     "type": "line",
                     "speaker": visible[1]["character_id"],
-                    "text": "Then we should decide what happens next.",
+                    "text": continuation,
                 }
             )
         dialogue.extend(
